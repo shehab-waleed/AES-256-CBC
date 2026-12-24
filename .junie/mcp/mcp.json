@@ -1,0 +1,11 @@
+{
+    "mcpServers": {
+        "laravel-boost": {
+            "command": "/Users/shehab/Library/Application Support/Herd/bin/php83",
+            "args": [
+                "/Users/shehab/Desktop/POCs/softlock-task/backend/artisan",
+                "boost:mcp"
+            ]
+        }
+    }
+}

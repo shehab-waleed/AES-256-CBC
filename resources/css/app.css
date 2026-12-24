@@ -1,0 +1,28 @@
+@import 'tailwindcss';
+
+#operation-status::backdrop {
+    background-color: rgb(15 23 42 / 0.5);
+}
+
+#upload-progress-bar {
+    position: relative;
+    overflow: hidden;
+}
+
+#upload-progress-bar.loading::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.35), transparent);
+    animation: progress-shimmer 1.2s infinite;
+}
+
+@keyframes progress-shimmer {
+    from {
+        transform: translateX(-100%);
+    }
+
+    to {
+        transform: translateX(100%);
+    }
+}

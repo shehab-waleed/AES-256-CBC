@@ -4,135 +4,143 @@ declare(strict_types=1);
 
 use App\DTOs\DecryptFileDto;
 use App\DTOs\EncryptFileDto;
-use App\DTOs\FileCipherKeyDto;
 use App\Exceptions\FileCipherException;
 use App\Services\OpenSslAes256CbcFileCipherService;
+use Illuminate\Filesystem\Filesystem;
 
-const TestCipherKey = 'DfqQiOMscEbAN5zpcOuMhZWvHYbHCg97E+D3cj6u9hVpYZkVD1waqNgClIiHgSYFukDTOq/Sk5mUuOdJ7ODXIQ==';
+const CipherTestChunkSize = 1024 * 1024;
 
-function cipherFileKey(): FileCipherKeyDto
-{
-    $decodedKey = base64_decode(TestCipherKey, true);
-
-    return new FileCipherKeyDto(
-        encryptionKey: substr($decodedKey, 0, 32),
-        authenticationKey: substr($decodedKey, 32, 32),
-    );
-}
-
-function createCipherSourceFile(string $content): string
-{
-    $path = tempnam(sys_get_temp_dir(), 'cipher-source');
-    file_put_contents($path, $content);
-
-    return $path;
-}
-
-function createCipherDestinationFile(): string
-{
-    return tempnam(sys_get_temp_dir(), 'cipher-destination');
-}
-
-it('encrypts and decrypts files of different sizes', function (int $size): void {
-    $service = new OpenSslAes256CbcFileCipherService();
-    $fileCipherKey = cipherFileKey();
-    $sourceContent = $size === 0 ? '' : random_bytes($size);
-    $sourcePath = createCipherSourceFile($sourceContent);
-    $encryptedPath = createCipherDestinationFile();
-    $decryptedPath = createCipherDestinationFile();
-
-    $service->encrypt(new EncryptFileDto(
+function encryptCipherTestFile(
+    string $sourcePath,
+    string $destinationPath,
+    string $encryptionKey,
+    string $authenticationKey,
+    int $chunkSize = CipherTestChunkSize,
+): void {
+    (new OpenSslAes256CbcFileCipherService())->encrypt(new EncryptFileDto(
         sourcePath: $sourcePath,
-        destinationPath: $encryptedPath,
-        encryptionKey: $fileCipherKey->encryptionKey,
-        authenticationKey: $fileCipherKey->authenticationKey,
-        chunkSize: 1024 * 1024,
+        destinationPath: $destinationPath,
+        encryptionKey: $encryptionKey,
+        authenticationKey: $authenticationKey,
+        chunkSize: $chunkSize,
     ));
+}
 
-    $service->decrypt(new DecryptFileDto(
-        sourcePath: $encryptedPath,
-        destinationPath: $decryptedPath,
-        encryptionKey: $fileCipherKey->encryptionKey,
-        authenticationKey: $fileCipherKey->authenticationKey,
-        chunkSize: 1024 * 1024,
+function decryptCipherTestFile(
+    string $sourcePath,
+    string $destinationPath,
+    string $encryptionKey,
+    string $authenticationKey,
+    int $chunkSize = CipherTestChunkSize,
+): void {
+    (new OpenSslAes256CbcFileCipherService())->decrypt(new DecryptFileDto(
+        sourcePath: $sourcePath,
+        destinationPath: $destinationPath,
+        encryptionKey: $encryptionKey,
+        authenticationKey: $authenticationKey,
+        chunkSize: $chunkSize,
     ));
+}
 
-    expect(sha1_file($decryptedPath))->toBe(sha1_file($sourcePath));
+beforeEach(function (): void {
+    $this->encryptionKey = random_bytes(32);
+    $this->authenticationKey = random_bytes(32);
+    $this->directory = sys_get_temp_dir().'/cipher-test-'.bin2hex(random_bytes(8));
+    mkdir($this->directory);
 
-    unlink($sourcePath);
-    unlink($encryptedPath);
-    unlink($decryptedPath);
+    $this->sourcePath = $this->directory.'/source';
+    $this->encryptedPath = $this->directory.'/encrypted';
+    $this->decryptedPath = $this->directory.'/decrypted';
+});
+
+afterEach(function (): void {
+    (new Filesystem())->deleteDirectory($this->directory);
+});
+
+it('encrypts and decrypts files of different sizes', function (int $size, int $chunkSize): void {
+    $sourceContent = $size === 0 ? '' : random_bytes($size);
+    file_put_contents($this->sourcePath, $sourceContent);
+
+    encryptCipherTestFile($this->sourcePath, $this->encryptedPath, $this->encryptionKey, $this->authenticationKey, $chunkSize);
+    decryptCipherTestFile($this->encryptedPath, $this->decryptedPath, $this->encryptionKey, $this->authenticationKey, $chunkSize);
+
+    expect(file_get_contents($this->decryptedPath))->toBe($sourceContent);
 })->with([
-    'empty file' => [0],
-    'one byte' => [1],
-    'fifteen bytes' => [15],
-    'one block' => [16],
-    'one block and one byte' => [17],
-    'one megabyte' => [1024 * 1024],
-    'one megabyte and one byte' => [1024 * 1024 + 1],
+    'empty file' => [0, CipherTestChunkSize],
+    'one byte' => [1, CipherTestChunkSize],
+    'fifteen bytes' => [15, CipherTestChunkSize],
+    'one block' => [16, CipherTestChunkSize],
+    'one block and one byte' => [17, CipherTestChunkSize],
+    'one chunk' => [CipherTestChunkSize, CipherTestChunkSize],
+    'one chunk and one byte' => [CipherTestChunkSize + 1, CipherTestChunkSize],
+    'many small chunks' => [1000, 16],
+    'many chunks ending on a chunk boundary' => [64, 32],
 ]);
 
-it('rejects a tampered encrypted file', function (): void {
-    $service = new OpenSslAes256CbcFileCipherService();
-    $fileCipherKey = cipherFileKey();
-    $sourcePath = createCipherSourceFile('secret content');
-    $encryptedPath = createCipherDestinationFile();
-    $decryptedPath = createCipherDestinationFile();
+it('produces the same ciphertext as a single openssl_encrypt call', function (): void {
+    $plaintext = random_bytes(1000);
+    file_put_contents($this->sourcePath, $plaintext);
 
-    $service->encrypt(new EncryptFileDto(
-        sourcePath: $sourcePath,
-        destinationPath: $encryptedPath,
-        encryptionKey: $fileCipherKey->encryptionKey,
-        authenticationKey: $fileCipherKey->authenticationKey,
-        chunkSize: 1024 * 1024,
-    ));
+    encryptCipherTestFile($this->sourcePath, $this->encryptedPath, $this->encryptionKey, $this->authenticationKey, 32);
 
-    $encryptedContent = file_get_contents($encryptedPath);
-    $encryptedContent[25] = chr((ord($encryptedContent[25]) + 1) % 256);
-    file_put_contents($encryptedPath, $encryptedContent);
+    $encryptedContent = file_get_contents($this->encryptedPath);
+    $initializationVector = substr($encryptedContent, 4, 16);
+    $singleCallCiphertext = openssl_encrypt($plaintext, 'aes-256-cbc', $this->encryptionKey, OPENSSL_RAW_DATA, $initializationVector);
 
-    expect(fn (): object => $service->decrypt(new DecryptFileDto(
-        sourcePath: $encryptedPath,
-        destinationPath: $decryptedPath,
-        encryptionKey: $fileCipherKey->encryptionKey,
-        authenticationKey: $fileCipherKey->authenticationKey,
-        chunkSize: 1024 * 1024,
-    )))->toThrow(FileCipherException::class);
-
-    unlink($sourcePath);
-    unlink($encryptedPath);
+    expect(substr($encryptedContent, 0, 4))->toBe('SFE1');
+    expect(substr($encryptedContent, 20, -32))->toBe($singleCallCiphertext);
 });
 
-it('rejects a file that does not use the application format', function (): void {
-    $service = new OpenSslAes256CbcFileCipherService();
-    $fileCipherKey = cipherFileKey();
-    $invalidPath = createCipherSourceFile('INVALID'.random_bytes(64));
-    $decryptedPath = createCipherDestinationFile();
+it('rejects a modified encrypted file without writing any plaintext', function (int $modifiedByteOffset): void {
+    file_put_contents($this->sourcePath, 'secret content');
+    encryptCipherTestFile($this->sourcePath, $this->encryptedPath, $this->encryptionKey, $this->authenticationKey);
 
-    expect(fn (): object => $service->decrypt(new DecryptFileDto(
-        sourcePath: $invalidPath,
-        destinationPath: $decryptedPath,
-        encryptionKey: $fileCipherKey->encryptionKey,
-        authenticationKey: $fileCipherKey->authenticationKey,
-        chunkSize: 1024 * 1024,
-    )))->toThrow(FileCipherException::class);
+    $encryptedContent = file_get_contents($this->encryptedPath);
+    $byteIndex = $modifiedByteOffset >= 0 ? $modifiedByteOffset : strlen($encryptedContent) + $modifiedByteOffset;
+    $encryptedContent[$byteIndex] = chr(ord($encryptedContent[$byteIndex]) ^ 1);
+    file_put_contents($this->encryptedPath, $encryptedContent);
 
-    unlink($invalidPath);
+    expect(fn () => decryptCipherTestFile($this->encryptedPath, $this->decryptedPath, $this->encryptionKey, $this->authenticationKey))
+        ->toThrow(FileCipherException::class, 'The encrypted file is invalid or has been modified.');
+    expect(file_exists($this->decryptedPath))->toBeFalse();
+})->with([
+    'initialization vector' => [10],
+    'ciphertext' => [25],
+    'authentication tag' => [-1],
+]);
+
+it('rejects decryption with a different authentication key', function (): void {
+    file_put_contents($this->sourcePath, 'secret content');
+    encryptCipherTestFile($this->sourcePath, $this->encryptedPath, $this->encryptionKey, $this->authenticationKey);
+
+    expect(fn () => decryptCipherTestFile($this->encryptedPath, $this->decryptedPath, $this->encryptionKey, random_bytes(32)))
+        ->toThrow(FileCipherException::class, 'The encrypted file is invalid or has been modified.');
 });
 
-it('rejects an encrypted file whose ciphertext is not block aligned', function (): void {
-    $service = new OpenSslAes256CbcFileCipherService();
-    $fileCipherKey = cipherFileKey();
-    $invalidPath = createCipherSourceFile('SFE1'.random_bytes(16).random_bytes(15).random_bytes(32));
-    $decryptedPath = createCipherDestinationFile();
+it('rejects malformed encrypted files', function (string $content, string $message): void {
+    file_put_contents($this->encryptedPath, $content);
 
-    expect(fn (): object => $service->decrypt(new DecryptFileDto(
-        sourcePath: $invalidPath,
-        destinationPath: $decryptedPath,
-        encryptionKey: $fileCipherKey->encryptionKey,
-        authenticationKey: $fileCipherKey->authenticationKey,
-        chunkSize: 1024 * 1024,
-    )))->toThrow(FileCipherException::class);
+    expect(fn () => decryptCipherTestFile($this->encryptedPath, $this->decryptedPath, $this->encryptionKey, $this->authenticationKey))
+        ->toThrow(FileCipherException::class, $message);
+})->with([
+    'too short' => fn (): array => ['SFE1'.random_bytes(16), 'The encrypted file is invalid.'],
+    'foreign format' => fn (): array => ['INVALID'.random_bytes(64), 'The file is not encrypted by this application.'],
+    'ciphertext not block aligned' => fn (): array => ['SFE1'.random_bytes(16 + 31 + 32), 'The encrypted file is invalid.'],
+]);
 
-    unlink($invalidPath);
+it('rejects an invalid cipher key', function (): void {
+    file_put_contents($this->sourcePath, 'content');
+
+    expect(fn () => encryptCipherTestFile($this->sourcePath, $this->encryptedPath, random_bytes(16), $this->authenticationKey))
+        ->toThrow(FileCipherException::class, 'The cipher key must be 32 bytes.');
 });
+
+it('rejects a chunk size that is not a multiple of the block size', function (int $chunkSize): void {
+    file_put_contents($this->sourcePath, 'content');
+
+    expect(fn () => encryptCipherTestFile($this->sourcePath, $this->encryptedPath, $this->encryptionKey, $this->authenticationKey, $chunkSize))
+        ->toThrow(FileCipherException::class, 'The cipher chunk size must be a multiple of 16 bytes.');
+})->with([
+    'zero' => [0],
+    'not aligned' => [100],
+]);

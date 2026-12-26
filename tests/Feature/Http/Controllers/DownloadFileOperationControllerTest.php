@@ -41,7 +41,8 @@ it('downloads a completed operation and keeps the output file', function (): voi
 
     $response->assertStatus(200);
     $response->assertHeader('Content-Type', 'application/octet-stream');
-    $response->streamedContent();
+    $response->assertDownload('document.enc');
+    expect($response->streamedContent())->toBe('encrypted content');
 
     Storage::disk('file-operations')->assertExists($fileOperation->output_path);
     expect($fileOperation->fresh()->downloaded_at)->not->toBeNull();

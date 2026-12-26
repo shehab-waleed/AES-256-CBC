@@ -2,110 +2,94 @@
 
 declare(strict_types=1);
 
+use App\Contracts\FileCipherService;
 use App\DTOs\EncryptFileDto;
-use App\DTOs\FileCipherKeyDto;
+use App\Enums\FileOperationStatus;
 use App\Jobs\ProcessFileOperationJob;
 use App\Models\FileOperation;
-use App\Services\FileCipherKeyProvider;
-use App\Services\FileService;
-use App\Services\OpenSslAes256CbcFileCipherService;
 use Illuminate\Support\Facades\Storage;
-
-const JobTestCipherKey = 'DfqQiOMscEbAN5zpcOuMhZWvHYbHCg97E+D3cj6u9hVpYZkVD1waqNgClIiHgSYFukDTOq/Sk5mUuOdJ7ODXIQ==';
-
-function jobCipherKey(): FileCipherKeyDto
-{
-    $decodedKey = base64_decode(JobTestCipherKey, true);
-
-    return new FileCipherKeyDto(
-        encryptionKey: substr($decodedKey, 0, 32),
-        authenticationKey: substr($decodedKey, 32, 32),
-    );
-}
 
 beforeEach(function (): void {
     Storage::fake('file-operations');
 });
 
-it('encrypts a queued file operation', function (): void {
-    $fileOperation = FileOperation::factory()->encrypt()->queued()->create([
-        'input_path' => 'operation-input',
-    ]);
+it('encrypts a file and decrypts it back to the original content', function (): void {
+    $encryptOperation = FileOperation::factory()->encrypt()->queued()->create(['input_path' => 'plain-input']);
+    Storage::disk('file-operations')->put('plain-input', 'plain content');
 
-    Storage::disk('file-operations')->put($fileOperation->input_path, 'plain content');
+    ProcessFileOperationJob::dispatchSync($encryptOperation->id);
 
-    (new ProcessFileOperationJob($fileOperation->id))->handle(
-        new OpenSslAes256CbcFileCipherService(),
-        new FileCipherKeyProvider(),
-        new FileService(),
-    );
+    $encryptOperation->refresh();
+    $encryptedContent = Storage::disk('file-operations')->get($encryptOperation->output_path);
 
-    $updatedFileOperation = $fileOperation->fresh();
+    expect($encryptOperation->status)->toBe(FileOperationStatus::Completed);
+    expect($encryptedContent)->not->toContain('plain content');
+    Storage::disk('file-operations')->assertMissing('plain-input');
 
-    expect($updatedFileOperation->status->value)->toBe('completed');
-    expect($updatedFileOperation->output_path)->toBe($fileOperation->id.'-encrypted');
-    Storage::disk('file-operations')->assertMissing($fileOperation->input_path);
-    Storage::disk('file-operations')->assertExists($updatedFileOperation->output_path);
-});
+    $decryptOperation = FileOperation::factory()->decrypt()->queued()->create(['input_path' => 'encrypted-input']);
+    Storage::disk('file-operations')->put('encrypted-input', $encryptedContent);
 
-it('decrypts a queued encrypted file operation', function (): void {
-    $cipherKey = jobCipherKey();
-    $sourcePath = tempnam(sys_get_temp_dir(), 'cipher-job-source');
-    $encryptedPath = tempnam(sys_get_temp_dir(), 'cipher-job-encrypted');
+    ProcessFileOperationJob::dispatchSync($decryptOperation->id);
 
-    file_put_contents($sourcePath, 'plain content');
+    $decryptOperation->refresh();
 
-    (new OpenSslAes256CbcFileCipherService())->encrypt(new EncryptFileDto(
-        sourcePath: $sourcePath,
-        destinationPath: $encryptedPath,
-        encryptionKey: $cipherKey->encryptionKey,
-        authenticationKey: $cipherKey->authenticationKey,
-        chunkSize: 1024 * 1024,
-    ));
-
-    $fileOperation = FileOperation::factory()->decrypt()->queued()->create([
-        'input_path' => 'operation-input',
-    ]);
-
-    Storage::disk('file-operations')->put(
-        $fileOperation->input_path,
-        file_get_contents($encryptedPath),
-    );
-
-    (new ProcessFileOperationJob($fileOperation->id))->handle(
-        new OpenSslAes256CbcFileCipherService(),
-        new FileCipherKeyProvider(),
-        new FileService(),
-    );
-
-    $updatedFileOperation = $fileOperation->fresh();
-
-    expect($updatedFileOperation->status->value)->toBe('completed');
-    expect($updatedFileOperation->output_path)->toBe($fileOperation->id.'-decrypted');
-    Storage::disk('file-operations')->assertMissing($fileOperation->input_path);
-    Storage::disk('file-operations')->assertExists($updatedFileOperation->output_path);
-
-    unlink($sourcePath);
-    unlink($encryptedPath);
+    expect($decryptOperation->status)->toBe(FileOperationStatus::Completed);
+    expect(Storage::disk('file-operations')->get($decryptOperation->output_path))->toBe('plain content');
+    Storage::disk('file-operations')->assertMissing('encrypted-input');
 });
 
 it('marks an invalid encrypted file as failed and cleans up stored files', function (): void {
-    $fileOperation = FileOperation::factory()->decrypt()->queued()->create([
-        'input_path' => 'operation-input',
-    ]);
+    $fileOperation = FileOperation::factory()->decrypt()->queued()->create(['input_path' => 'operation-input']);
+    Storage::disk('file-operations')->put('operation-input', 'invalid encrypted content');
 
-    Storage::disk('file-operations')->put($fileOperation->input_path, 'invalid encrypted content');
+    ProcessFileOperationJob::dispatchSync($fileOperation->id);
 
-    (new ProcessFileOperationJob($fileOperation->id))->handle(
-        new OpenSslAes256CbcFileCipherService(),
-        new FileCipherKeyProvider(),
-        new FileService(),
-    );
+    $fileOperation->refresh();
 
-    $updatedFileOperation = $fileOperation->fresh();
+    expect($fileOperation->status)->toBe(FileOperationStatus::Failed);
+    expect($fileOperation->error_message)->toBe('The encrypted file is invalid.');
+    Storage::disk('file-operations')->assertMissing('operation-input');
+    Storage::disk('file-operations')->assertMissing($fileOperation->processedFilePath());
+});
 
-    expect($updatedFileOperation->status->value)->toBe('failed');
-    expect($updatedFileOperation->error_message)->toBe('The encrypted file is invalid.');
-    Storage::disk('file-operations')->assertMissing($fileOperation->input_path);
-    Storage::disk('file-operations')->assertMissing($fileOperation->id.'-decrypted');
+it('marks the operation as failed when the uploaded file is missing', function (): void {
+    $fileOperation = FileOperation::factory()->encrypt()->queued()->create(['input_path' => 'missing-input']);
+
+    ProcessFileOperationJob::dispatchSync($fileOperation->id);
+
+    $fileOperation->refresh();
+
+    expect($fileOperation->status)->toBe(FileOperationStatus::Failed);
+    expect($fileOperation->error_message)->toBe('The uploaded file is no longer available.');
+});
+
+it('rethrows unexpected errors, removes partial output, and marks the operation as failed', function (): void {
+    $fileOperation = FileOperation::factory()->encrypt()->queued()->create(['input_path' => 'operation-input']);
+    Storage::disk('file-operations')->put('operation-input', 'plain content');
+
+    $this->mock(FileCipherService::class)
+        ->shouldReceive('encrypt')
+        ->andReturnUsing(function (EncryptFileDto $dto): never {
+            file_put_contents($dto->destinationPath, 'partial output');
+
+            throw new RuntimeException('Unexpected disk failure.');
+        });
+
+    expect(fn () => ProcessFileOperationJob::dispatchSync($fileOperation->id))
+        ->toThrow(RuntimeException::class, 'Unexpected disk failure.');
+
+    $fileOperation->refresh();
+
+    expect($fileOperation->status)->toBe(FileOperationStatus::Failed);
+    expect($fileOperation->error_message)->toBe('The file operation failed after all retry attempts because of an unexpected server error.');
+    Storage::disk('file-operations')->assertMissing('operation-input');
+    Storage::disk('file-operations')->assertMissing($fileOperation->processedFilePath());
+});
+
+it('does not change a completed operation when failed is called', function (): void {
+    $fileOperation = FileOperation::factory()->completed()->create();
+
+    (new ProcessFileOperationJob($fileOperation->id))->failed(new RuntimeException('Late failure.'));
+
+    expect($fileOperation->fresh()->status)->toBe(FileOperationStatus::Completed);
 });

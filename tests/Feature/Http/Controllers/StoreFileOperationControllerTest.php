@@ -89,6 +89,19 @@ it('returns 422 when the output name contains a path separator', function (): vo
     $response->assertJsonValidationErrors(['output_name']);
 });
 
+it('returns 422 when the output name contains a control character', function (): void {
+    $uploadedFile = UploadedFile::fake()->create('document.txt', 10);
+
+    $response = $this->postJson(route('file-operations.store'), [
+        'file' => $uploadedFile,
+        'operation' => 'encrypt',
+        'output_name' => "document\n.enc",
+    ]);
+
+    $response->assertStatus(422);
+    $response->assertJsonValidationErrors(['output_name']);
+});
+
 it('returns 422 when the file exceeds the configured upload size', function (): void {
     config(['file-cipher.max_upload_kilobytes' => 1]);
     $uploadedFile = UploadedFile::fake()->create('large.txt', 2);
